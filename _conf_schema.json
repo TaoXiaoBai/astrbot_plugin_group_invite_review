@@ -221,7 +221,17 @@
         "description": "原因询问与自助申诉",
         "type": "bool",
         "default": true,
-        "hint": "支持私聊、共同群 @bot，以及换号或朋友代申诉；只记录并通知，不自动解封"
+        "hint": "识别本 Bot 的原因询问与复核请求；无关聊天不接管。共同群 @bot 或朋友代交可转人工。"
+      },
+      "self_appeal_review": {
+        "description": "本人私聊由模型复核",
+        "type": "bool", "default": true,
+        "hint": "本人请求复核时结合本次处罚、解释和可用画像判断。仅处理带守卫来源与唯一编号的封禁，遵循 LLM 管理工具权限；旧记录、其他插件处罚、指定人工或证据不足转人工。恢复聊天不等于撤销历史。"
+      },
+      "notify_reason_only": {
+        "description": "只问原因也通知管理员",
+        "type": "bool", "default": false,
+        "hint": "默认只回复当事人。开启后，原因询问也受下方管理员通知总开关控制。"
       },
       "blacklist_inquiry_reply": {
         "description": "自动回复询问",
@@ -430,6 +440,42 @@
         "type": "bool",
         "default": false,
         "hint": "注意：独立于禁言报复总开关！默认关闭；开启后按经验证归因对象执行持久化待恢复的即时拉黑，可与画像积分同时启用。"
+      }
+    }
+  },
+  "risk_control": {
+    "description": "风控复核",
+    "type": "object",
+    "items": {
+      "ignore_bot_messages": {
+        "description": "不回复已识别的群机器人",
+        "type": "bool",
+        "default": true,
+        "hint": "根据本机已连接账号、协议明确标记或手填名单拦截，不凭昵称或文本猜测。"
+      },
+      "recognize_local_bots": {
+        "description": "本机 QQ 机器人互认",
+        "type": "bool",
+        "default": true,
+        "hint": "读取同一 AstrBot 中当前已连接的 OneBot QQ；接口不可用时仍可手填。"
+      },
+      "loop_cooldown_enable": {
+        "description": "群聊连续互回时暂停回复",
+        "type": "bool",
+        "default": true,
+        "hint": "一分钟内连续三次在本 bot 的模型回复后 8 秒内接话，暂停该群对该账号的默认 LLM 回复 3 分钟。不通知、不标记为机器人。"
+      },
+      "bot_qq_ids": {
+        "description": "已知机器人 QQ",
+        "type": "string",
+        "default": "",
+        "hint": "逗号或空格分隔；协议端不标记机器人时手动填写。"
+      },
+      "mute_scene_review": {
+        "description": "先复核禁言原因再处理",
+        "type": "bool",
+        "default": true,
+        "hint": "区分刷屏、日常管理、骂战和故意诱导。证据不足不自动处罚；关掉则恢复旧流程。"
       }
     }
   },

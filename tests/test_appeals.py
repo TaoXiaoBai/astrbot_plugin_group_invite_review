@@ -51,6 +51,7 @@ class AppealTests(unittest.IsolatedAsyncioTestCase):
     def plugin(self, decision=None, banned=()):
         plugin = self.make_plugin()
         plugin._ask_blacklist_inquiry = AsyncMock(return_value=decision or {
+            "is_guard_related": True,
             "is_inquiry": True,
             "is_appeal": True,
             "target_qq": "20000",
@@ -84,13 +85,14 @@ class AppealTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_banned_sender_can_appeal_in_shared_group_before_ban_gate(self):
         plugin = self.plugin({
+            "is_guard_related": True,
             "is_inquiry": True, "is_appeal": True, "target_qq": "",
             "reply": "", "reason": "本人申诉",
         }, banned=("20000",))
         event = AppealEvent("@bot 我要申诉，之前是误封", sender="20000", group="30000")
         await plugin.on_private_blacklist_inquiry(event)
         self.assertTrue(event.stopped)
-        self.assertIn("申诉已收到", event.sent[0][0])
+        self.assertIn("管理员", event.sent[0][0])
         record = plugin._kv["appeal_records"][0]
         self.assertEqual(record["target_qq"], "20000")
         self.assertEqual(record["source"], "group")
@@ -110,16 +112,50 @@ class AppealTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_alt_without_original_qq_is_asked_to_supply_it(self):
         plugin = self.plugin({
+            "is_guard_related": True,
             "is_inquiry": True, "is_appeal": True, "target_qq": "",
             "reply": "已收到", "reason": "换号申诉",
         })
         event = AppealEvent("这是我的小号，我要申诉", sender="21000")
         await plugin.on_private_blacklist_inquiry(event)
-        self.assertIn("补充要申诉的原 QQ 号", event.sent[0][0])
-        self.assertEqual(plugin._kv["appeal_records"][0]["target_qq"], "")
+        self.assertIn("我想替 12345 申诉", event.sent[0][0])
+        self.assertNotIn("appeal_records", plugin._kv)
+        plugin._notify.assert_not_awaited()
+
+    async def test_unverified_appeals_leave_normal_chat_untouched(self):
+        for text, target, banned, scope in (
+            ("游戏账号什么时候解封", "", (), True),
+            ("给游戏账号 20000 解封", "20000", ("20000",), False),
+            ("请给被你封禁的 QQ 20000 解封", "20000", (), True),
+            ("请帮我解封", "20000", ("20000",), True),
+            ("替 120000 申诉", "20000", ("20000",), True),
+            ("替 20000 申诉", "20000", ("20000",), "true"),
+        ):
+            with self.subTest(text=text, scope=scope):
+                plugin = self.plugin({
+                    "is_guard_related": scope, "is_appeal": True, "target_qq": target,
+                }, banned=banned)
+                event = AppealEvent(text)
+                await plugin.on_private_blacklist_inquiry(event)
+                self.assertFalse(event.stopped)
+                self.assertTrue(event.call_llm)
+                self.assertFalse(event.sent)
+                self.assertNotIn("appeal_records", plugin._kv)
+                plugin._notify.assert_not_awaited()
+
+    async def test_ban_lookup_failure_does_not_submit_appeal(self):
+        plugin = self.plugin()
+        plugin._is_user_banned = AsyncMock(side_effect=RuntimeError("fixture"))
+        event = AppealEvent("替 20000 申诉")
+        await plugin.on_private_blacklist_inquiry(event)
+        self.assertFalse(event.stopped)
+        self.assertFalse(event.sent)
+        self.assertNotIn("appeal_records", plugin._kv)
+        plugin._notify.assert_not_awaited()
 
     async def test_reason_inquiry_still_works_without_creating_appeal(self):
         plugin = self.plugin({
+            "is_guard_related": True,
             "is_inquiry": True, "is_appeal": False,
             "reply": "原因已说明", "reason": "询问原因",
         })
@@ -127,7 +163,26 @@ class AppealTests(unittest.IsolatedAsyncioTestCase):
         await plugin.on_private_blacklist_inquiry(event)
         self.assertTrue(event.stopped)
         self.assertNotIn("appeal_records", plugin._kv)
+        plugin._notify.assert_not_awaited()
+        plugin.config.setdefault("private_intent", {})["notify_reason_only"] = True
+        await plugin.on_private_blacklist_inquiry(event)
         self.assertIn("[黑名单/拒绝原因询问]", plugin._notify.await_args.args[1])
+
+    async def test_private_review_sends_persona_reply_only_for_confirmed_outcome(self):
+        for action, success, expected in (("restore", True, "restore"), ("keep", False, "keep"),
+                                          ("restore", False, "human"), ("human", False, "human")):
+            with self.subTest(action=action, success=success):
+                plugin = self.plugin({"is_guard_related": True, "is_appeal": True, "wants_human": False}, banned=("20000",))
+                entry = {"user_id": "20000", "source": "group_invite_guard", "ban_id": "abc", "duration": -1}
+                plugin._get_ban_config = Mock(return_value=({"ban_list": [entry]}, ""))
+                plugin._review_own_appeal = AsyncMock(return_value=(action, "这是人格回复"))
+                plugin._unban_text.return_value = success
+                event = AppealEvent("我想申诉", sender="20000")
+                await plugin.on_private_blacklist_inquiry(event)
+                self.assertEqual(plugin._kv['appeal_records'][0]['review_outcome'], expected)
+                self.assertEqual(plugin._notify.await_count, int(expected == 'human'))
+                self.assertEqual('这是人格回复' in event.sent[0][0], expected != 'human')
+                self.assertEqual(plugin._unban_text.await_count, int(action == 'restore'))
 
     async def test_duplicate_delivery_does_not_duplicate_record_or_notify(self):
         plugin = self.plugin(banned=("20000",))
@@ -139,7 +194,7 @@ class AppealTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(event.sent), 1)
 
     async def test_storage_failure_never_claims_appeal_was_saved(self):
-        plugin = self.plugin()
+        plugin = self.plugin(banned=("20000",))
         plugin._kv["appeal_records"] = {"invalid": True}
         event = AppealEvent("替 20000 申诉", sender="21000")
         await plugin.on_private_blacklist_inquiry(event)
@@ -149,7 +204,7 @@ class AppealTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plugin._kv["appeal_records"], {"invalid": True})
 
     async def test_admin_can_query_appeal_records(self):
-        plugin = self.plugin()
+        plugin = self.plugin(banned=("20000",))
         event = AppealEvent("替 20000 申诉", sender="21000")
         await plugin.on_private_blacklist_inquiry(event)
         query = AppealEvent("/申诉记录")

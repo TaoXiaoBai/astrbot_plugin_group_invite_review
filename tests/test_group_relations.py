@@ -157,7 +157,7 @@ class GroupRelationTests(unittest.IsolatedAsyncioTestCase):
             p._read_ban_entries = lambda: [("55555", "keep blacklist")]
             req = types.SimpleNamespace(system_prompt="base")
             await p.on_llm_request(event, req)
-            self.assertIn("keep blacklist", req.system_prompt)
+            self.assertNotIn("keep blacklist", req.system_prompt)
 
     async def test_relation_failure_does_not_block_invite_approval(self):
         p = self.make_plugin(membership=["OUT", "OUT", "OUT"])
@@ -194,7 +194,7 @@ class GroupRelationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scoped_fallback_marker_does_not_remove_blacklist_or_use_global_invites(self):
         p = self.make_plugin()
-        p._read_ban_entries = lambda: [("55555", "must retain blacklist")]
+        p._find_ban_entry = lambda qq: {"reason": "must retain blacklist"} if qq == "20000" else None
         p._kv["invite_records"] = {"77777": [{"inviter": "66666"}]}
         await p.on_group_join(self.notice())
         event = self.notice()
@@ -204,17 +204,20 @@ class GroupRelationTests(unittest.IsolatedAsyncioTestCase):
         await p.on_llm_request(event, req)
         self.assertIn("30000", req.system_prompt)
         self.assertNotIn("77777", req.system_prompt)
-        self.assertIn("must retain blacklist", req.system_prompt)
+        self.assertIn("当前对话人", req.system_prompt)
+        self.assertNotIn("must retain blacklist", req.system_prompt)
         before = req.system_prompt
         await p.on_llm_request(event, req)
         self.assertEqual(before, req.system_prompt)
         req = types.SimpleNamespace(system_prompt=RELATION_MARKER)
         await p.on_llm_request(event, req)
-        self.assertIn("must retain blacklist", req.system_prompt)
+        self.assertIn("当前对话人", req.system_prompt)
+        self.assertNotIn("must retain blacklist", req.system_prompt)
         self.assertIn("guard_group_relations", req.system_prompt)
         req = types.SimpleNamespace(system_prompt=RELATION_MARKER + '\n<!-- astrbot-bot-group-claims:{"30000":1} -->')
         await p.on_llm_request(event, req)
-        self.assertIn("must retain blacklist", req.system_prompt)
+        self.assertIn("当前对话人", req.system_prompt)
+        self.assertNotIn("must retain blacklist", req.system_prompt)
         self.assertNotIn("guard_group_relations", req.system_prompt)
         event.get_group_id = lambda: ""
         event.get_sender_id = lambda: "40000"

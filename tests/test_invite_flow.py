@@ -182,6 +182,8 @@ class InviteFlowTests(unittest.IsolatedAsyncioTestCase):
         plugin.context = types.SimpleNamespace(get_config=lambda: {"admins_id": []})
         plugin.config = {
             "basic": {"enable": True},
+            # Legacy flow fixtures; scene-review tests turn the new route on explicitly.
+            "risk_control": {"mute_scene_review": False},
             "decision": {
                 "auto_approve": True,
                 "auto_reject": True,
