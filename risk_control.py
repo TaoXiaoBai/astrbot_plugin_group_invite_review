@@ -296,21 +296,21 @@ class RiskControlMixin:
         scope = self._mute_counter_key(event, group_id)
         if not scope:
             return
-        # Persist a claim before the model or any punitive action. Old uncertain claims are not replayed.
         try:
             async with self._invite_lock("_scene_kv_lock"):
                 ledger = await self._scene_ledger()
-                if event_key in ledger["events"]:
+                prior = ledger["events"].get(event_key)
+                if prior is not None and prior.get("state") != "reviewing":
                     return
-                now = time.time()
-                ledger["events"] = {key: item for key, item in ledger["events"].items()
-                    if now - item.get("created_at", now) <= 7 * 86400}
-                if len(ledger["events"]) >= 2000:
-                    raise ValueError("mute scene ledger full")
-                record = {"scope": scope, "created_at": now, "state": "reviewing", "duration": self._parse_mute_duration(value(raw, "duration"))}
-                ledger["events"][event_key] = record
-                await self.put_kv_data(SCENE_KEY, ledger)
-            inviter = await self._verified_join_inviter(group_id, event_self(raw), event=event)
+            try:
+                inviter = await self._verified_join_inviter(
+                    group_id, event_self(raw), event=event
+                )
+            except Exception as exc:
+                inviter = ""
+                logger.warning(
+                    f"group_invite_guard: mute scene inviter unavailable: {type(exc).__name__}"
+                )
             counts = await self.get_kv_data("mute_counts_scoped_v1", {})
             count = max(0, int(counts.get(scope, 0))) + 1 if isinstance(counts, dict) else 1
             try:
@@ -320,8 +320,25 @@ class RiskControlMixin:
             except Exception as exc:
                 decision = unknown("复核失败：" + type(exc).__name__)
             async with self._invite_lock("_scene_kv_lock"):
+                if not self._guard_enabled():
+                    return
                 ledger = await self._scene_ledger()
-                record = ledger["events"][event_key]
+                prior = ledger["events"].get(event_key)
+                if prior is not None and prior.get("state") != "reviewing":
+                    return
+                now = time.time()
+                ledger["events"] = {
+                    key: item
+                    for key, item in ledger["events"].items()
+                    if now - item.get("created_at", now) <= 7 * 86400
+                }
+                if event_key not in ledger["events"] and len(ledger["events"]) >= 2000:
+                    raise ValueError("mute scene ledger full")
+                record = {
+                    "scope": scope,
+                    "created_at": now,
+                    "duration": self._parse_mute_duration(value(raw, "duration")),
+                }
                 exempt = decision["scene"] == "bot_loop"
                 if exempt:
                     total = sum(item.get("duration") or 0 for key, item in ledger["events"].items()
@@ -332,6 +349,7 @@ class RiskControlMixin:
                         decision = unknown("机器人互聊禁言已超出本群近 24 小时累计 2 小时豁免额度")
                 decision = dict(decision, inviter=inviter)
                 record.update({"state": "action_started", "decision": decision, "loop_exempt": exempt})
+                ledger["events"][event_key] = record
                 await self.put_kv_data(SCENE_KEY, ledger)
         except asyncio.CancelledError:
             raise

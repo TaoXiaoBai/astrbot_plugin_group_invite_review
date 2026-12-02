@@ -7,6 +7,7 @@ import math
 import re
 import time
 import uuid
+from contextlib import nullcontext
 from contextvars import ContextVar
 from datetime import datetime
 from functools import wraps
@@ -42,6 +43,22 @@ class ActionResult(str):
 _PROTECTION_EVENT = ContextVar("group_invite_guard_protection_event", default=None)
 _KICK_INVITER = ContextVar("group_invite_guard_kick_inviter", default="")
 _AUTO_DIRECT = ContextVar("group_invite_guard_auto_direct", default=None)
+_AUTO_ACTION_GATE = ContextVar("group_invite_guard_auto_action_gate", default=None)
+
+
+def _automatic_action(switch):
+    def decorate(handler):
+        @wraps(handler)
+        async def guarded(self, *args, **kwargs):
+            token = _AUTO_ACTION_GATE.set((self, getattr(self, switch)))
+            try:
+                return await handler(self, *args, **kwargs)
+            finally:
+                _AUTO_ACTION_GATE.reset(token)
+
+        return guarded
+
+    return decorate
 
 
 def _protected_notice(handler):
@@ -53,12 +70,11 @@ def _protected_notice(handler):
         group = str(_get_value(raw, "group_id") or "")
         inviter = ""
         if _get_value(raw, "notice_type") == "group_decrease" and self._cfg("basic", "enable", True):
-            try:
-                relations = await self._danger_relations(event=event, group_id=group)
-                inviter = str(relations[0].get("inviter") or "") if len(relations) == 1 else ""
-            except Exception as exc:
-                logger.warning(f"group_invite_guard: inviter punishment skipped: {exc}")
-            await self._record_relation_notice_safely(event, "OUT")
+            result = await self._record_relation_notice_safely(event, "OUT")
+            if result:
+                if result.get("status") != "recorded":
+                    return
+                inviter = self._valid_person_qq(result.get("previous_inviter"))
         operator = str(_get_value(raw, "operator_id") or "")
         reason = self._protection_reason(operator, group)
         if reason:
@@ -539,7 +555,7 @@ class AdminCommandFilter(filter.CustomFilter):
     "astrbot_plugin_group_invite_guard",
     "Kimi",
     "让 LLM 根据人格设定判断是否通过邀请加群，支持自动同意/拒绝或仅通知管理员；私聊问能否加群/发邀请链接也会被识别",
-    "1.34.0",
+    "1.34.1",
 )
 class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
     def __init__(self, context: Context, config: dict):
@@ -608,6 +624,44 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 await task
             except asyncio.CancelledError:
                 pass
+
+    def _guard_enabled(self):
+        return _as_bool(self._cfg("basic", "enable", True))
+
+    def _approval_enabled(self, action):
+        switch = {"approve": "auto_approve", "reject": "auto_reject"}.get(action)
+        return bool(
+            switch
+            and self._guard_enabled()
+            and _as_bool(self._cfg("decision", switch, False))
+        )
+
+    def _kick_revenge_enabled(self):
+        mode = (
+            str(self._cfg("kick_revenge", "revenge_mode", "off") or "off")
+            .strip()
+            .lower()
+        )
+        return self._guard_enabled() and mode in ("delete_friend", "delete_and_ban")
+
+    def _kick_operator_enabled(self):
+        return self._guard_enabled() and _as_bool(
+            self._cfg("kick_revenge", "kick_ban_operator", False)
+        )
+
+    def _mute_profile_enabled(self):
+        return self._guard_enabled() and _as_bool(
+            self._cfg("mute_revenge", "profile_mute_enable", True)
+        )
+
+    def _mute_retaliation_enabled(self):
+        return self._guard_enabled() and _as_bool(
+            self._cfg("mute_revenge", "mute_retaliation_enable", False)
+        )
+
+    def _automatic_action_allowed(self):
+        gate = _AUTO_ACTION_GATE.get()
+        return gate is None or gate[0] is not self or gate[1]()
 
     def _cfg(self, group: str, key: str, default: Any = None) -> Any:
         """读取嵌套分组配置 self.config[group][key]；分组/键缺失时回退旧平铺顶层 key，最后回退 default。"""
@@ -751,7 +805,7 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             logger.warning(f"group_invite_guard: 配置迁移失败（不影响运行）: {exc}")
 
     def _migrate_ban_list_sync(self) -> None:
-        """启动时自动修复 qq_tools 黑名单的历史格式：把 qq / id / uin 统一成 user_id，并去重。"""
+        """统一兼容黑名单账号字段，不丢弃其他来源的记录。"""
         config, err = self._get_ban_config()
         if config is None:
             return
@@ -760,35 +814,18 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         except Exception as exc:
             logger.warning(f"group_invite_guard: 读取黑名单做迁移失败: {exc}")
             return
-        if not isinstance(ban_list, list):
+        if not self._valid_ban_list(ban_list):
             return
 
         new_list = []
-        seen = set()
-        migrated = 0
         for item in ban_list:
-            if not isinstance(item, dict):
-                continue
-            user_id = str(item.get("user_id") or "").strip()
-            if not user_id:
-                for field in ("qq", "id", "uin"):
-                    val = str(item.get(field) or "").strip()
-                    if val:
-                        user_id = val
-                        migrated += 1
-                        break
-            if not user_id:
-                continue
-            if user_id in seen:
-                continue
-            seen.add(user_id)
-            new_item = dict(item)
-            new_item["user_id"] = user_id
+            (user_id,) = self._ban_entry_ids(item)
+            new_item = dict(item, user_id=user_id)
             for field in ("qq", "id", "uin"):
                 new_item.pop(field, None)
             new_list.append(new_item)
 
-        if migrated > 0 or len(new_list) != len(ban_list):
+        if new_list != ban_list:
             config["ban_list"] = new_list
             save = getattr(config, "save_config", None)
             if callable(save):
@@ -802,10 +839,7 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                     pass
                 except Exception as exc:
                     logger.warning(f"group_invite_guard: 黑名单迁移保存失败（运行期仍生效）: {exc}")
-            logger.info(
-                f"group_invite_guard: 已迁移 {migrated} 条旧格式黑名单记录，"
-                f"去重后 {len(new_list)} 条"
-            )
+            logger.info("group_invite_guard: 已归一化旧格式黑名单账号字段")
 
     @filter.custom_filter(GroupInviteRequestFilter)
     async def on_group_invite(self, event: AstrMessageEvent):
@@ -830,10 +864,27 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             pass
         history_umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
 
-        request_key = self._make_request_key(raw, flag)
+        bot = None
+        resolved_target = None
+        if not self_id and self._guard_enabled():
+            bot = self._find_onebot_client(event)
+            resolved_target = await self._resolve_invite_target(
+                bot, self_id, invited_id
+            )
+            target_state, self_id, _ = resolved_target
+        legacy_request_key = self._make_request_key(raw, flag)
+        request_key = self._make_request_key(raw, flag, platform_id, self_id=self_id)
         record_id, duplicate, reconcile = await self._begin_invite_request(
-            group_id, inviter_qq, comment, request_key, target_state,
-            platform_id, self_id, invited_id, bool(flag),
+            group_id,
+            inviter_qq,
+            comment,
+            request_key,
+            target_state,
+            platform_id,
+            self_id,
+            invited_id,
+            bool(flag),
+            legacy_request_key=legacy_request_key,
         )
         if duplicate:
             logger.info(f"group_invite_guard: duplicate invite ignored: {request_key}")
@@ -859,13 +910,19 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             except Exception:
                 pass
 
-            bot = self._find_onebot_client(event)
-            target_state, self_id, target_error = await self._resolve_invite_target(
-                bot, self_id, invited_id
-            )
+            if resolved_target is None:
+                bot = self._find_onebot_client(event)
+                resolved_target = await self._resolve_invite_target(
+                    bot, self_id, invited_id
+                )
+            target_state, self_id, target_error = resolved_target
             await self._update_invite_record(
-                group_id, record_id, target_state=target_state, self_id=self_id,
+                group_id,
+                record_id,
+                target_state=target_state,
+                self_id=self_id,
                 target_error=target_error,
+                **({"request_key": request_key} if not reconcile else {}),
             )
             if target_state == "NOT_FOR_BOT":
                 await self._finish_not_for_bot(group_id, record_id, target_error)
@@ -898,7 +955,9 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             await self._release_invite_request(request_key)
 
     @staticmethod
-    def _make_request_key(raw: Any, flag: str) -> str:
+    def _make_request_key(
+        raw: Any, flag: str, platform_id: str | None = None, *, self_id: str = ""
+    ) -> str:
         if flag:
             source = f"flag:{flag}"
         else:
@@ -907,6 +966,13 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 for key in ("self_id", "invited_id", "group_id", "user_id", "sub_type", "comment", "time")
             }
             source = "event:" + json.dumps(fields, ensure_ascii=False, sort_keys=True)
+        if platform_id is not None:
+            scope = [
+                platform_id,
+                self_id or str(_get_value(raw, "self_id") or "").strip(),
+                str(_get_value(raw, "group_id") or "").strip(),
+            ]
+            source = json.dumps([scope, source], ensure_ascii=False)
         return "req_" + hashlib.sha256(source.encode("utf-8")).hexdigest()[:24]
 
     def _invite_lock(self, name: str) -> asyncio.Lock:
@@ -980,9 +1046,18 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             pass
 
     async def _begin_invite_request(
-        self, group_id: str, inviter_qq: str, comment: str, request_key: str,
-        target_state: str, platform_id: str, self_id: str, invited_id: str,
+        self,
+        group_id: str,
+        inviter_qq: str,
+        comment: str,
+        request_key: str,
+        target_state: str,
+        platform_id: str,
+        self_id: str,
+        invited_id: str,
         has_flag: bool,
+        *,
+        legacy_request_key: str = "",
     ) -> tuple[str, bool, bool]:
         async with self._invite_lock("_invite_state_lock"):
             inflight = getattr(self, "_invite_inflight", None)
@@ -998,18 +1073,26 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 records = {}
             normalized = self._normalize_invite_records(records)
 
-            for recs in normalized.values():
-                for rec in recs:
-                    if str(rec.get("request_key") or "") != request_key:
-                        continue
-                    state = str(rec.get("execution_state") or "")
-                    if state.endswith("_IN_FLIGHT") or state == "ACTION_IN_FLIGHT":
-                        inflight.add(request_key)
-                        return str(rec.get("record_id") or ""), False, True
-                    if state and state not in ("RECEIVED", "REVIEWING", "DECIDED"):
-                        return str(rec.get("record_id") or ""), True, False
+            storage_group = str(group_id or "").strip() or "(未知群)"
+            for rec in normalized.get(storage_group, []):
+                stored_key = str(rec.get("request_key") or "")
+                if stored_key != request_key and not (
+                    legacy_request_key
+                    and stored_key == legacy_request_key
+                    and platform_id
+                    and self_id
+                    and str(rec.get("platform_id") or "") == platform_id
+                    and str(rec.get("self_id") or "") == self_id
+                ):
+                    continue
+                state = str(rec.get("execution_state") or "")
+                if state.endswith("_IN_FLIGHT") or state == "ACTION_IN_FLIGHT":
                     inflight.add(request_key)
-                    return str(rec.get("record_id") or ""), False, False
+                    return str(rec.get("record_id") or ""), False, True
+                if state and state not in ("RECEIVED", "REVIEWING", "DECIDED"):
+                    return str(rec.get("record_id") or ""), True, False
+                inflight.add(request_key)
+                return str(rec.get("record_id") or ""), False, False
 
             record_id = uuid.uuid4().hex[:8]
             protocol_error = "" if has_flag else "邀请请求缺少 flag，无法调用审批接口"
@@ -1197,11 +1280,16 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             return
         if before_revision is not None:
             self._remember_relation_scope(bot, platform_id, self_id)
-            await self._record_relation_safely(
-                platform_id=platform_id, self_id=self_id, group_id=group_id,
-                membership=membership_before, evidence="邀请前匹配 bot 查询" if membership_before != "UNKNOWN" else "收到邀请，尚未确认入群",
-                event_key="relation:request:" + request_key, expected_revision=before_revision,
-                inviter=inviter_qq if membership_before == "OUT" else None, request_key=request_key)
+            if membership_before == "OUT":
+                await self._record_relation_safely(
+                    platform_id=platform_id,
+                    self_id=self_id,
+                    group_id=group_id,
+                    membership=membership_before,
+                    evidence="邀请前匹配 bot 查询",
+                    event_key="relation:request:" + request_key,
+                    expected_revision=before_revision,
+                )
         await self._update_invite_record(
             group_id, record_id,
             action="审核中",
@@ -1293,7 +1381,11 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
 
         reply_status = ""
         may_reply = bool(outcome.get("decision_succeeded"))
-        if reply and self._cfg("decision", "reply_inviter_on_decision", True):
+        if (
+            reply
+            and self._guard_enabled()
+            and self._cfg("decision", "reply_inviter_on_decision", True)
+        ):
             if not may_reply:
                 reply_status = "未发送（实际动作未成功，避免承诺结果）"
             elif bot is None:
@@ -1336,7 +1428,13 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             alt_warning=alt_warning,
         )
         if after_revision is not None and membership_after in ("IN", "OUT"):
-            admission = await self._find_admission_for_join(group_id, self_id, platform_id) if saved else None
+            admission = (
+                await self._find_admission_for_join(
+                    group_id, self_id, platform_id, request_key=request_key
+                )
+                if saved and membership_before == "OUT" and membership_after == "IN"
+                else None
+            )
             await self._record_relation_safely(
                 platform_id=platform_id, self_id=self_id, group_id=group_id,
                 membership=membership_after, evidence="邀请后匹配 bot 查询",
@@ -1375,6 +1473,11 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             "refresh_membership": False, "state": "NO_ACTION",
             "result": "仅通知管理员（未自动处理）", "protocol_error": "",
         }
+        if not self._guard_enabled():
+            outcome.update(
+                state="DISABLED_RECORDED", result="插件已禁用，未提交自动动作"
+            )
+            return outcome
         if action == "unknown":
             outcome.update(state="LLM_FAILED", result="LLM 未给出有效决策")
             return outcome
@@ -1410,12 +1513,7 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 bot, group_id, self_id, record_id, action, reason
             )
 
-        enabled = (
-            action == "approve" and _as_bool(self._cfg("decision", "auto_approve", False))
-        ) or (
-            action == "reject" and _as_bool(self._cfg("decision", "auto_reject", False))
-        )
-        if not enabled:
+        if not self._approval_enabled(action):
             return outcome
         if not flag:
             outcome.update(state="MISSING_FLAG", result="未执行（请求缺少 flag）")
@@ -1445,14 +1543,26 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             )
             return outcome
 
+        if not self._approval_enabled(action):
+            outcome.update(result="审批开关已关闭，未提交协议动作")
+            return outcome
         outcome["attempted"] = True
         outcome["refresh_membership"] = True
         try:
-            await self._call_action(
-                bot, "set_group_add_request", flag=flag, sub_type=sub_type,
-                approve=action == "approve",
-                reason="" if action == "approve" else (reason or "bot 自动拒绝"),
+            token = _AUTO_ACTION_GATE.set(
+                (self, lambda: self._approval_enabled(action))
             )
+            try:
+                await self._call_action(
+                    bot,
+                    "set_group_add_request",
+                    flag=flag,
+                    sub_type=sub_type,
+                    approve=action == "approve",
+                    reason="" if action == "approve" else (reason or "bot 自动拒绝"),
+                )
+            finally:
+                _AUTO_ACTION_GATE.reset(token)
             outcome.update(
                 succeeded=True, decision_succeeded=True,
                 state="APPROVED" if action == "approve" else "REJECTED",
@@ -1520,8 +1630,28 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 "protocol_error": "无法持久化动作前状态",
             }
 
+        def can_leave():
+            return self._guard_enabled() and self._cfg(
+                "unexpected_join", "mode", "notify_only"
+            ) in ("leave", "message_then_leave")
+
+        paused = {
+            "attempted": False,
+            "succeeded": False,
+            "decision_succeeded": False,
+            "refresh_membership": False,
+            "state": "NO_ACTION",
+            "result": "异常入群补偿开关已关闭，未提交退群",
+            "protocol_error": "",
+        }
+        if not can_leave():
+            return paused
         errors = []
-        if mode == "message_then_leave":
+        if (
+            mode == "message_then_leave"
+            and self._cfg("unexpected_join", "mode", "notify_only")
+            == "message_then_leave"
+        ):
             message = str(
                 self._cfg("unexpected_join", "custom_leave_message", "") or ""
             ).strip()
@@ -1534,6 +1664,8 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                     errors.append(f"群消息发送失败：{exc}")
             else:
                 errors.append("自定义退群语句为空")
+        if not can_leave():
+            return paused
         try:
             await self._call_action(
                 bot, "set_group_leave", group_id=int(group_id), is_dismiss=False
@@ -1582,6 +1714,37 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             or re.search(r"(?:请求|邀请)?已(?:经)?同意", text)
         )
 
+    @staticmethod
+    def _message_identity(event):
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        return (
+            str(event.get_platform_id() or "").strip(),
+            str(
+                getattr(event, "get_self_id", lambda: "")()
+                or _get_value(raw, "self_id")
+                or ""
+            ).strip(),
+            str(event.get_sender_id() or "").strip(),
+            str(
+                getattr(event, "get_group_id", lambda: "")()
+                or _get_value(raw, "group_id")
+                or ""
+            ).strip(),
+            _get_value(raw, "message_type"),
+            str(getattr(event, "unified_msg_origin", "") or "").strip(),
+        )
+
+    def _message_review_current(self, event, identity, switch):
+        try:
+            return (
+                self._guard_enabled()
+                and _as_bool(self._cfg("private_intent", switch, True))
+                and self._message_identity(event) == identity
+                and not AdminCommandFilter().filter(event, self.config)
+            )
+        except Exception:
+            return False
+
     @filter.custom_filter(PrivateInviteIntentFilter)
     async def on_private_invite_intent(self, event: AstrMessageEvent):
         if not self._cfg("basic", "enable", True):
@@ -1602,20 +1765,17 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         ):
             return
 
-        platform_id = None
         try:
-            platform_id = event.get_platform_id()
-        except Exception:
-            pass
-
-        history_umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        try:
+            identity = self._message_identity(event)
+            platform_id, _, sender_id, _, _, history_umo = identity
             decision = await self._ask_private_intent(text, platform_id, history_umo)
         except Exception as exc:
             logger.error(f"group_invite_guard: private intent LLM failed: {exc}")
             return
 
-        if not _as_bool(decision.get("is_invite_intent")):
+        if not _as_bool(
+            decision.get("is_invite_intent")
+        ) or not self._message_review_current(event, identity, "enable_private_intent"):
             return
 
         # 确认是加群意图，接管这条私聊，阻止默认 LLM 回复
@@ -1625,7 +1785,6 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         except Exception:
             pass
 
-        sender_id = event.get_sender_id() or ""
         reply = _safe_text(decision.get("reply") if isinstance(decision, dict) else "", 500)
         reason = _safe_text(decision.get("reason") if isinstance(decision, dict) else "", 300)
 
@@ -1640,7 +1799,9 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         if bot is None:
             logger.error("group_invite_guard: no OneBot client for private intent notify")
             return
-        if self._cfg("private_intent", "private_intent_notify", True):
+        if self._cfg(
+            "private_intent", "private_intent_notify", True
+        ) and self._message_review_current(event, identity, "enable_private_intent"):
             await self._notify(bot, note)
 
     def _looks_like_blacklist_inquiry(self, text: str) -> bool:
@@ -1945,16 +2106,19 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         if AdminCommandFilter().filter(event, self.config):
             return
 
-        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
-        group_id = str(event.get_group_id() or _get_value(raw, "group_id") or "").strip()
-        source = "group" if group_id or _get_value(raw, "message_type") == "group" else "private"
-        if source == "group" and not getattr(event, "is_at_or_wake_command", False):
-            return
+        identity = self._message_identity(event)
+        platform_id, self_id, sender_id, group_id, message_type, history_umo = identity
+        source = "group" if group_id or message_type == "group" else "private"
 
-        platform_id = str(event.get_platform_id() or "")
-        sender_id = str(event.get_sender_id() or "").strip()
-        self_id = str(event.get_self_id() or _get_value(raw, "self_id") or "").strip()
-        history_umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        def inquiry_current():
+            return self._message_review_current(
+                event, identity, "enable_blacklist_inquiry"
+            ) and (
+                source == "private" or getattr(event, "is_at_or_wake_command", False)
+            )
+
+        if not inquiry_current():
+            return
         try:
             decision = await self._ask_blacklist_inquiry(
                 sender_id, text, platform_id, history_umo, source, group_id
@@ -1963,7 +2127,7 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             logger.error(f"group_invite_guard: blacklist inquiry LLM failed: {exc}")
             return
 
-        if decision.get("is_guard_related") is not True:
+        if decision.get("is_guard_related") is not True or not inquiry_current():
             return
         is_appeal = _as_bool(decision.get("is_appeal"))
         if not _as_bool(decision.get("is_inquiry")) and not is_appeal:
@@ -1997,6 +2161,11 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             logger.warning(f"group_invite_guard: appeal ban lookup failed: {type(exc).__name__}")
             return
 
+        if not inquiry_current() or (
+            needs_target
+            and not self._cfg("private_intent", "blacklist_inquiry_reply", True)
+        ):
+            return
         try:
             event.stop_event()
             event.should_call_llm(False)
@@ -2036,16 +2205,30 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 outcome = "human"
                 reply = "我记下了。这次我不自己下结论，留给管理员看。"
                 try:
-                    if (source == "private" and sender_id == target_qq and sender_banned
-                            and decision.get("wants_human") is False
-                            and self._cfg("private_intent", "self_appeal_review", True)
-                            and self._tool_allowed(event)[0]):
+                    if (
+                        inquiry_current()
+                        and source == "private"
+                        and sender_id == target_qq
+                        and sender_banned
+                        and decision.get("wants_human") is False
+                        and self._cfg("private_intent", "self_appeal_review", True)
+                        and self._tool_allowed(event)[0]
+                    ):
                         entry = dict(self._find_ban_entry(sender_id) or {})
                         if self._same_reviewed_ban(sender_id, entry):
                             action, natural = await self._review_own_appeal(event, sender_id, text, entry)
-                            if (action == "restore" and self._tool_allowed(event)[0]
-                                    and self._cfg("private_intent", "self_appeal_review", True)
-                                    and await self._unban_text(sender_id, reviewed_ban=entry) is True):
+                            if (
+                                action == "restore"
+                                and inquiry_current()
+                                and self._tool_allowed(event)[0]
+                                and self._cfg(
+                                    "private_intent", "self_appeal_review", True
+                                )
+                                and await self._unban_text(
+                                    sender_id, reviewed_ban=entry
+                                )
+                                is True
+                            ):
                                 outcome, reply = action, natural or "那我们继续聊吧。"
                             elif action == "keep":
                                 outcome, reply = action, natural or "我看过了，这次我还是想先维持原来的决定。"
@@ -2057,6 +2240,8 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 except Exception as exc:
                     logger.warning(f"group_invite_guard: self appeal review incomplete: {type(exc).__name__}")
 
+        if not inquiry_current():
+            return
         if created and self._cfg("private_intent", "blacklist_inquiry_reply", True) and reply:
             try:
                 await event.send(MessageChain(chain=[Plain(reply)]))
@@ -2071,7 +2256,11 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         if bot is None:
             logger.error("group_invite_guard: no OneBot client for blacklist inquiry notify")
             return
-        if created and self._cfg("private_intent", "blacklist_inquiry_notify", True):
+        if (
+            created
+            and inquiry_current()
+            and self._cfg("private_intent", "blacklist_inquiry_notify", True)
+        ):
             note = self._compose_blacklist_inquiry_note(
                 sender_id, text, reply, reason, sender_banned, source, group_id,
                 appeal_id, target_qq, target_banned, saved,
@@ -2090,37 +2279,34 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
     async def on_group_join(self, event: AstrMessageEvent):
         if not self._cfg("basic", "enable", True):
             return
-        await self._record_relation_notice_safely(event, "IN")
-        if not self._cfg("kick_revenge", "record_group_join", True):
+        result = await self._record_relation_notice_safely(event, "IN")
+        if result and result.get("status") != "recorded":
             return
-
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
-        if raw is None:
-            return
-
         group_id = str(_get_value(raw, "group_id") or "")
         if not group_id:
             return
-        operator_id = str(_get_value(raw, "operator_id") or "")
-        self_id = str(_get_value(raw, "self_id") or "")
-        admission = await self._find_admission_for_join(group_id, self_id, str(event.get_platform_id() or ""))
-        await self._record_join(
-            group_id,
-            operator_id,
-            request_key=str((admission or {}).get("request_key") or ""),
-            inviter=str((admission or {}).get("inviter") or ""),
-        )
-        if admission:
+        admission = (result or {}).get("admission") or {}
+        if admission.get("record_id"):
             await self._update_invite_record(
                 group_id,
-                str(admission.get("record_id") or ""),
+                str(admission["record_id"]),
                 membership_after="IN",
                 admission_bound=True,
                 admission_time=int(time.time()),
             )
+        if self._cfg("kick_revenge", "record_group_join", True):
+            relation = (result or {}).get("relation") or {}
+            await self._record_join(
+                group_id,
+                str(_get_value(raw, "operator_id") or ""),
+                request_key=str(relation.get("request_key") or ""),
+                inviter=str(relation.get("inviter") or ""),
+            )
 
     @filter.custom_filter(GroupKickFilter)
     @_protected_notice
+    @_automatic_action("_guard_enabled")
     async def on_group_kick(self, event: AstrMessageEvent):
         if not self._cfg("basic", "enable", True):
             return
@@ -2163,8 +2349,14 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         cross_line = ""
         if inviter_qq and revenge_on:
             # 跨群连坐：先退出该邀请人邀请过的其它群，再报复（消息仍只发一次）
-            cross_line = await self._cross_group_leave(inviter_qq, group_id, records, bot)
-            result = await self._take_revenge(inviter_qq, bot)
+            token = _AUTO_ACTION_GATE.set((self, self._kick_revenge_enabled))
+            try:
+                cross_line = await self._cross_group_leave(
+                    inviter_qq, group_id, records, bot
+                )
+                result = await self._take_revenge(inviter_qq, bot)
+            finally:
+                _AUTO_ACTION_GATE.reset(token)
             if self._ban_result_ok(result):
                 await self._mark_inviter_dealt(inviter_qq)
                 banned.add(inviter_qq)
@@ -2204,7 +2396,9 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
 
     async def _cross_group_leave(self, inviter_qq: str, exclude_group: str, records, bot) -> str:
         """只退出当前账号最近确认 IN 且邀请人明确匹配的其它群。"""
-        if not _as_bool(self._cfg("kick_revenge", "cross_group_retaliation", False)):
+        if not self._automatic_action_allowed() or not _as_bool(
+            self._cfg("kick_revenge", "cross_group_retaliation", False)
+        ):
             return ""
         inviter_qq = str(inviter_qq or "").strip()
         if not inviter_qq or bot is None:
@@ -2218,6 +2412,10 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             return ""
         parts = []
         for gid in groups:
+            if not self._automatic_action_allowed() or not _as_bool(
+                self._cfg("kick_revenge", "cross_group_retaliation", False)
+            ):
+                break
             protected = self._action_protection(inviter_qq, gid)
             if protected:
                 parts.append(f"群 {gid}：{protected}")
@@ -2232,9 +2430,12 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         )
         return "连坐退群：" + "；".join(parts)
 
-    async def _ban_kick_operator(self, operator_id: str, bot, already_banned: set) -> str:
+    @_automatic_action("_kick_operator_enabled")
+    async def _ban_kick_operator(
+        self, operator_id: str, bot, already_banned: set
+    ) -> str:
         """被踢时按 kick_ban_operator 拉黑踢人者，走与手动拉黑相同的完整流程；返回通知用结果行，未执行返回空。"""
-        if not _as_bool(self._cfg("kick_revenge", "kick_ban_operator", False)):
+        if not self._kick_operator_enabled():
             return ""
         operator_id = str(operator_id or "").strip()
         if not operator_id:
@@ -2252,7 +2453,16 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             return result
         return f"踢人者 {operator_id} 处理结果：{result}"
 
-    async def _find_admission_for_join(self, group_id: str, self_id: str, platform_id: str = "") -> dict | None:
+    async def _find_admission_for_join(
+        self,
+        group_id: str,
+        self_id: str,
+        platform_id: str = "",
+        *,
+        event_time: int = 0,
+        excluded=(),
+        request_key: str = "",
+    ) -> dict | None:
         if not platform_id or not self_id:
             return None
         try:
@@ -2262,21 +2472,35 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         now = int(time.time())
         candidates = []
         for rec in self._normalize_invite_records(records).get(str(group_id), []):
+            rec_key = str(rec.get("request_key") or "")
+            if not rec_key or rec.get("admission_bound") or rec_key in excluded:
+                continue
             if str(rec.get("target_state") or "") != "VERIFIED":
                 continue
             if str(rec.get("self_id") or "") != self_id or str(rec.get("platform_id") or "") != platform_id:
                 continue
             try:
-                age = now - int(rec.get("time") or 0)
+                recorded_at = int(rec.get("time") or 0)
+                age = now - recorded_at
+                if event_time and not 0 <= event_time - recorded_at <= 600:
+                    continue
             except Exception:
                 continue
             if age < -60 or age > 600:
                 continue
             state = str(rec.get("execution_state") or "")
-            if state not in ("APPROVED", "EXTERNAL_JOIN_APPROVED", "APPROVE_IN_FLIGHT"):
+            if state not in (
+                "APPROVED",
+                "EXTERNAL_JOIN_APPROVED",
+                "ALREADY_APPROVED_VERIFIED",
+            ):
                 continue
             candidates.append(rec)
-        return candidates[0] if len(candidates) == 1 else None
+        if len(candidates) == 1 and (
+            not request_key or candidates[0].get("request_key") == request_key
+        ):
+            return candidates[0]
+        return None
 
     async def _admission_inviter(self, group_id: str, invite_records=None, *, bot=None, event=None) -> str:
         relations = await self._danger_relations(bot=bot, event=event, group_id=group_id)
@@ -2431,12 +2655,16 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             active_events = self._active_mute_events = set()
         active_events.add(event_key_for_activity)
         try:
+            if not self._guard_enabled():
+                return
             event_bot = self._find_onebot_client(event)
             if event_bot is not None:
                 recovery_bots = getattr(self, "_mute_recovery_bots", None)
                 if recovery_bots is None:
                     recovery_bots = self._mute_recovery_bots = {}
-                recovery_bots[self_id] = event_bot
+                platform, account = event_scope(event)
+                if platform and account:
+                    recovery_bots[platform, account] = event_bot
             if self._risk_enabled():
                 await self._run_reviewed_mute(event, raw, group_id, operator_id, event_bot,
                     profile_enabled, direct_blacklist, retaliation_enabled)
@@ -2781,6 +3009,8 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         return "failure"
 
     async def _deliver_profile_job(self, event_key: str) -> None:
+        if not self._mute_profile_enabled():
+            return
         await self._cancel_protected_mute_targets(event_key)
         async with self._invite_lock("_mute_delivery_lock"):
             jobs = await self._load_mute_jobs()
@@ -2819,6 +3049,8 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                     continue
                 inflight[marker] = task
             try:
+                if not self._mute_profile_enabled():
+                    return
                 if self._mute_target_protection(payload, target.get("qq", "")):
                     await self._cancel_protected_mute_targets(event_key)
                     continue
@@ -2932,7 +3164,12 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 await self._save_mute_jobs(jobs)
             targets = [dict(item) for item in job.get("direct_targets") or []]
         self_id = str(payload.get("self_id") or "")
-        bot = getattr(self, "_mute_recovery_bots", {}).get(self_id)
+        platform_id = str(payload.get("platform_id") or "")
+        bot = (
+            getattr(self, "_mute_recovery_bots", {}).get((platform_id, self_id))
+            if platform_id and self_id
+            else None
+        )
         mode = str(
             self._cfg("mute_revenge", "mute_ban_mode", "astrbot_ban")
             or "astrbot_ban"
@@ -3041,6 +3278,8 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         return {"status": "cancelled", "cancelled": cancelled}
 
     async def _recover_mute_jobs(self) -> None:
+        if not self._guard_enabled():
+            return
         async with self._invite_lock("_mute_delivery_lock"):
             jobs = await self._load_mute_jobs()
             keys = [
@@ -3069,7 +3308,9 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         *, scene_review: dict | None = None,
     ) -> dict:
         outcome = {"banned": set(), "left": False}
-        if self._action_protection(operator_id, group_id):
+        if not self._mute_retaliation_enabled() or self._action_protection(
+            operator_id, group_id
+        ):
             return outcome
         counter_key = self._mute_counter_key(event, group_id)
         if not counter_key:
@@ -3366,11 +3607,19 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         except Exception as exc:
             return f"通知 {inviter_qq} 失败：{exc}"
 
+    @_automatic_action("_mute_retaliation_enabled")
     async def _execute_mute_retaliation(
-        self, bot, group_id: str, operator_id: str, count: int,
-        duration: int | None = None, decision_reason: str = "",
-        inviter_qq: str = "", llm_leave: bool = False,
-        already_banned: set[str] | None = None, count_scope: str = "",
+        self,
+        bot,
+        group_id: str,
+        operator_id: str,
+        count: int,
+        duration: int | None = None,
+        decision_reason: str = "",
+        inviter_qq: str = "",
+        llm_leave: bool = False,
+        already_banned: set[str] | None = None,
+        count_scope: str = "",
         allowed_targets: set[str] | None = None,
     ) -> dict:
         actually_banned = set(already_banned or set())
@@ -3379,7 +3628,9 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             "actually_banned_targets": actually_banned,
             "left": False,
         }
-        if self._action_protection(operator_id, group_id):
+        if not self._mute_retaliation_enabled() or self._action_protection(
+            operator_id, group_id
+        ):
             await self._restore_mute_count(count_scope, count)
             return outcome
         target = str(
@@ -3403,14 +3654,19 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                     except Exception as exc:
                         logger.warning(f"group_invite_guard: mute inviter lookup failed: {exc}")
 
-            if inviter_qq and notify_inviter:
+            if inviter_qq and notify_inviter and self._mute_retaliation_enabled():
                 outcome["long_notice_inviter"] = inviter_qq
                 notice = await self._send_mute_inviter_notice(bot, inviter_qq)
                 if notice.startswith("已私聊通知"):
                     outcome["notified_inviter"] = inviter_qq
                 if notice:
                     ban_results.append(notice)
-            elif inviter_qq and target in ("inviter", "both") and not llm_leave:
+            elif (
+                inviter_qq
+                and target in ("inviter", "both")
+                and not llm_leave
+                and self._mute_retaliation_enabled()
+            ):
                 outcome["ban_notice_inviter"] = inviter_qq
                 notice = await self._send_ban_notice(bot, inviter_qq)
                 if notice.startswith("已私聊通知") or not notice:
@@ -3421,7 +3677,9 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             await self._restore_mute_count(count_scope, count)
             raise
 
-        if self._action_protection(operator_id, group_id):
+        if not self._mute_retaliation_enabled() or self._action_protection(
+            operator_id, group_id
+        ):
             await self._restore_mute_count(count_scope, count)
             return outcome
         try:
@@ -3453,6 +3711,8 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
 
         seen = set()
         for qq in targets:
+            if not self._mute_retaliation_enabled():
+                break
             qq = str(qq or "").strip()
             if not qq or qq in seen:
                 continue
@@ -3852,22 +4112,33 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         return data
 
     @staticmethod
-    def _ban_entry_active(item):
+    def _ban_entry_end(item):
         try:
             duration = item.get("duration", -1)
             if isinstance(duration, bool):
-                return False
+                return None
             duration = float(duration)
             if duration == -1:
-                return True
+                return math.inf
             start = item.get("ban_time", 0)
             if isinstance(start, bool):
-                return False
+                return None
             start = float(start)
             expiry = start + duration
-            return duration > 0 and start >= 0 and all(map(math.isfinite, (duration, start, expiry))) and time.time() < expiry
+            if (
+                duration >= 0
+                and start >= 0
+                and all(map(math.isfinite, (duration, start, expiry)))
+            ):
+                return expiry if duration else 0
         except (TypeError, ValueError, OverflowError):
-            return False
+            pass
+        return None
+
+    @classmethod
+    def _ban_entry_active(cls, item):
+        end = cls._ban_entry_end(item)
+        return end is not None and time.time() < end
 
     def _find_ban_entry(self, qq: str) -> dict | None:
         """在 qq_tools 黑名单里找某 QQ 的完整记录（含原因/拉黑时间），找不到或黑名单不可用返回 None。
@@ -3889,9 +4160,8 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 continue
             if not self._ban_entry_active(item):
                 continue
-            for field in ("user_id", "qq", "id", "uin"):
-                if str(item.get(field) or "").strip() == qq:
-                    return item
+            if qq in self._ban_entry_ids(item):
+                return item
         return None
 
     async def get_actor_policy_snapshot(
@@ -5835,6 +6105,20 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         return result
 
     async def _call_action_raw(self, bot: Any, action: str, **params: Any) -> Any:
+        def ensure_enabled():
+            if (
+                action
+                in (
+                    "set_group_add_request",
+                    "delete_friend",
+                    "set_group_leave",
+                    "send_private_msg",
+                    "send_group_msg",
+                )
+                and not self._automatic_action_allowed()
+            ):
+                raise RuntimeError("自动动作已暂停")
+
         if action in ("delete_friend", "set_group_leave"):
             reason = self._action_protection(
                 params.get("user_id", ""), params.get("group_id", "")
@@ -5844,6 +6128,7 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         unsupported_error = None
         method = getattr(bot, action, None)
         if callable(method):
+            ensure_enabled()
             try:
                 return await self._invoke_action(method, None, params)
             except Exception as exc:
@@ -5855,6 +6140,7 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             fn = getattr(bot, name, None)
             if not callable(fn):
                 continue
+            ensure_enabled()
             try:
                 return await self._invoke_action(fn, action, params)
             except Exception as exc:
@@ -5864,6 +6150,7 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
 
         api_call = getattr(getattr(bot, "api", None), "call_action", None)
         if callable(api_call):
+            ensure_enabled()
             return await self._invoke_action(api_call, action, params)
         if unsupported_error is not None:
             raise unsupported_error
@@ -5930,7 +6217,7 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
     async def _take_revenge(self, inviter_qq: str, bot) -> str:
         """按 revenge_mode 对邀请人执行报复，返回人类可读结果；单个动作失败不抛出，写入结果字符串。"""
         mode = str(self._cfg("kick_revenge", "revenge_mode", "off") or "off").strip().lower()
-        if mode not in ("delete_friend", "delete_and_ban"):
+        if not self._guard_enabled() or mode not in ("delete_friend", "delete_and_ban"):
             return ActionResult("未启用报复")
         return await self._punish_user(inviter_qq, bot, "被踢后报复", internal_ban=mode == "delete_and_ban")
 
@@ -6150,14 +6437,26 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         return config, ""
 
     @staticmethod
-    def _filter_ban_list(ban_list, qq):
-        """从 ban_list 移除指定 QQ 的旧记录并返回新列表；非 list 输入按空列表处理。"""
-        if not isinstance(ban_list, list):
-            ban_list = []
+    def _ban_entry_ids(item):
+        if not isinstance(item, dict):
+            return set()
+        return {
+            uid
+            for field in ("user_id", "qq", "id", "uin")
+            if (uid := str(item.get(field) or "").strip())
+            and re.fullmatch(r"[0-9]+", uid)
+        }
+
+    @classmethod
+    def _valid_ban_list(cls, entries):
+        return isinstance(entries, list) and all(
+            len(cls._ban_entry_ids(item)) == 1 for item in entries
+        )
+
+    @classmethod
+    def _filter_ban_list(cls, ban_list, qq):
         return [
-            item
-            for item in ban_list
-            if not (isinstance(item, dict) and str(item.get("user_id")) == str(qq))
+            item for item in ban_list if str(qq).strip() not in cls._ban_entry_ids(item)
         ]
 
     async def _save_ban_config(self, config):
@@ -6175,6 +6474,8 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
     async def _ban_inviter(self, inviter_qq: str, reason: str = "拉黑") -> str:
         """把邀请人加入 AstrBot 黑名单（qq_tools 插件），不可用时降级并注明。"""
         async with self._invite_lock("_qq_tools_lock"):
+            if not self._automatic_action_allowed():
+                return ActionResult("自动动作已暂停")
             if _AUTO_DIRECT.get() is self and not self._direct_enabled():
                 return ActionResult("自动 direct 已暂停，保留 pending")
             protected = self._action_protection(inviter_qq)
@@ -6183,7 +6484,23 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             config, err = self._get_ban_config()
             if config is None:
                 return ActionResult(err, errors=(err,))
-            old_list = config.get("ban_list")
+            try:
+                old_list = config.get("ban_list")
+            except Exception as exc:
+                return ActionResult("黑名单读取失败", errors=(str(exc),))
+            if not self._valid_ban_list(old_list):
+                return ActionResult(
+                    "黑名单格式异常，未修改", errors=("invalid ban_list",)
+                )
+            if any(
+                str(inviter_qq).strip() in self._ban_entry_ids(item)
+                and (
+                    item.get("source") != "group_invite_guard" or not item.get("ban_id")
+                )
+                and ((end := self._ban_entry_end(item)) is None or time.time() < end)
+                for item in old_list
+            ):
+                return ActionResult("保留已有外部或来源不明的封禁记录")
             try:
                 ban_time = int(time.time())
                 ban_list = self._filter_ban_list(old_list, inviter_qq)
@@ -6656,7 +6973,11 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
     def _same_reviewed_ban(self, qq, expected):
         config, _ = self._get_ban_config()
         entries = config.get("ban_list") if config is not None else None
-        if not isinstance(entries, list) or not expected.get("ban_id") or expected.get("source") != "group_invite_guard":
+        if (
+            not self._valid_ban_list(entries)
+            or not expected.get("ban_id")
+            or expected.get("source") != "group_invite_guard"
+        ):
             return False
         matches = [row for row in entries if not self._filter_ban_list([row], qq)]
         return matches == [expected] and self._ban_entry_active(expected)
@@ -6671,15 +6992,33 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         persisted = False
         ban_state_known = False
         ban_write_failed = False
-        async with self._invite_lock("_mute_action_lock"):
-            if reviewed_ban is not None and not self._same_reviewed_ban(qq, reviewed_ban):
+        automatic = reviewed_ban is not None
+        early_ban_lock = (
+            self._invite_lock("_qq_tools_lock") if automatic else nullcontext()
+        )
+
+        def can_restore():
+            return not automatic or (
+                self._guard_enabled() and self._same_reviewed_ban(qq, reviewed_ban)
+            )
+
+        async with self._invite_lock("_mute_action_lock"), early_ban_lock:
+            if not can_restore():
                 return False
             try:
                 async with self._invite_lock("_mute_delivery_lock"):
+                    if not can_restore():
+                        return False
                     watermarks = await self._direct_watermarks()
+                    jobs = await self._load_mute_jobs() if automatic else None
+                    if not can_restore():
+                        return False
                     watermarks[qq] = max(int(watermarks.get(qq) or 0), watermark)
                     await self.put_kv_data("direct_unban_watermarks", watermarks)
-                    jobs = await self._load_mute_jobs()
+                    if jobs is None:
+                        jobs = await self._load_mute_jobs()
+                    if not can_restore():
+                        return False
                     cancelled = 0
                     for job in jobs.values():
                         if not isinstance(job, dict):
@@ -6694,32 +7033,39 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 parts.append(f"旧 direct 任务取消失败：{exc}")
                 if reviewed_ban is not None:
                     return False
-            async with self._invite_lock("_qq_tools_lock"):
-                if reviewed_ban is not None and not self._same_reviewed_ban(qq, reviewed_ban):
+            async with (
+                nullcontext() if automatic else self._invite_lock("_qq_tools_lock")
+            ):
+                if not can_restore():
                     return False
                 config, err = self._get_ban_config()
                 if config is None:
                     parts.append(f"AstrBot 黑名单：{err}")
                 else:
-                    ban_state_known = True
-                    old_list = config.get("ban_list")
-                    normalized = old_list if isinstance(old_list, list) else []
-                    new_list = self._filter_ban_list(normalized, qq)
-                    if len(new_list) == len(normalized):
-                        parts.append(f"AstrBot 黑名单：{qq} 不在黑名单中")
+                    try:
+                        old_list = config.get("ban_list")
+                        if not self._valid_ban_list(old_list):
+                            raise ValueError("黑名单格式异常")
+                    except Exception as exc:
+                        parts.append(f"AstrBot 黑名单读取失败：{exc}")
                     else:
-                        try:
-                            config["ban_list"] = new_list
-                            if not await self._save_ban_config(config):
-                                raise RuntimeError("未能持久化")
-                            persisted = True
-                            parts.append(f"AstrBot 黑名单：已解封 {qq}")
-                        except BaseException as exc:
-                            config["ban_list"] = old_list
-                            ban_write_failed = True
-                            if not isinstance(exc, Exception):
-                                raise
-                            parts.append(f"AstrBot 黑名单解封失败：{exc}")
+                        ban_state_known = True
+                        new_list = self._filter_ban_list(old_list, qq)
+                        if len(new_list) == len(old_list):
+                            parts.append(f"AstrBot 黑名单：{qq} 不在黑名单中")
+                        else:
+                            try:
+                                config["ban_list"] = new_list
+                                if not await self._save_ban_config(config):
+                                    raise RuntimeError("未能持久化")
+                                persisted = True
+                                parts.append(f"AstrBot 黑名单：已解封 {qq}")
+                            except BaseException as exc:
+                                config["ban_list"] = old_list
+                                ban_write_failed = True
+                                if not isinstance(exc, Exception):
+                                    raise
+                                parts.append(f"AstrBot 黑名单解封失败：{exc}")
             if reviewed_ban is not None and not persisted:
                 return False
             cleared = await self._mark_inviter_dealt(qq, dealt=False)
