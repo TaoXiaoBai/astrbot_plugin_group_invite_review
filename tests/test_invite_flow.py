@@ -299,23 +299,26 @@ class InviteFlowTests(unittest.IsolatedAsyncioTestCase):
     def seed_inflight(self, plugin, state, decision):
         raw = self.raw()
         plugin._kv["invite_records"] = {
-            "30000": [{
-                "record_id": "seeded01",
-                "request_key": plugin._make_request_key(raw, raw["flag"]),
-                "inviter": "20000",
-                "comment": "hello",
-                "time": 123456,
-                "decision": decision,
-                "decision_reason": "seeded",
-                "review_state": "DECIDED",
-                "execution_state": state,
-                "membership_before": "OUT",
-                "action_attempted": True,
-                "action_succeeded": False,
-                "auto_executed": True,
-                "target_state": "VERIFIED",
-                "self_id": "10000",
-            }]
+            "30000": [
+                {
+                    "record_id": "seeded01",
+                    "request_key": plugin._make_request_key(raw, raw["flag"]),
+                    "inviter": "20000",
+                    "comment": "hello",
+                    "time": 123456,
+                    "decision": decision,
+                    "decision_reason": "seeded",
+                    "review_state": "DECIDED",
+                    "execution_state": state,
+                    "membership_before": "OUT",
+                    "action_attempted": True,
+                    "action_succeeded": False,
+                    "auto_executed": True,
+                    "target_state": "VERIFIED",
+                    "self_id": "10000",
+                    "platform_id": "test",
+                }
+            ]
         }
         return raw
 
@@ -2893,11 +2896,11 @@ class PersonalMuteLinkTests(unittest.IsolatedAsyncioTestCase):
             calls.append((str(qq), bot))
             return ActionResult("已拉黑", persisted=True)
         plugin._apply_mute_ban = AsyncMock(side_effect=ban)
-        plugin._mute_recovery_bots = {"10000": bot_a}
+        plugin._mute_recovery_bots = {("test", "10000"): bot_a}
         await plugin._recover_mute_jobs()
         self.assertEqual(calls, [("20000", bot_a)])
         self.assertEqual(plugin._kv["mute_event_jobs"][key_b]["direct_targets"][0]["state"], "pending")
-        plugin._mute_recovery_bots["10001"] = bot_b
+        plugin._mute_recovery_bots["test", "10001"] = bot_b
         await plugin._recover_mute_jobs()
         self.assertEqual(calls[-1], ("20001", bot_b))
         self.assertEqual(plugin._kv["mute_event_jobs"][key_a]["payload"]["self_id"], "10000")
@@ -3480,8 +3483,20 @@ class TrustedInviteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(name == "get_group_member_info" for name, _ in bot.calls), 3)
         plugin._ask_llm.assert_not_awaited()
         plugin._build_invite_context.assert_not_awaited()
-        await plugin.on_group_join(FakeEvent({"group_id": 30000,
-            "operator_id": 20000, "self_id": 10000}, bot))
+        await plugin.on_group_join(
+            FakeEvent(
+                {
+                    "post_type": "notice",
+                    "notice_type": "group_increase",
+                    "sub_type": "invite",
+                    "group_id": 30000,
+                    "operator_id": 20000,
+                    "self_id": 10000,
+                    "user_id": 10000,
+                },
+                bot,
+            )
+        )
         join = plugin._kv["join_records"]["30000"]
         self.assertEqual(join["inviter"], "20000")
         self.assertEqual(join["request_key"], rec["request_key"])

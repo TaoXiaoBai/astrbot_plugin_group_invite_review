@@ -27,13 +27,27 @@ class BlacklistSafetyTests(unittest.IsolatedAsyncioTestCase):
         config = Config(ban_list=[])
         p._get_ban_config = lambda: (config, "")
         bot = fixtures.ApiOnly()
-        p._mute_recovery_bots = {"10000": bot}
+        p._mute_recovery_bots = {("test", "10000"): bot}
         now = int(time.time() * 1000)
         p._kv["mute_event_jobs"] = {
-            "old": {"payload": {"self_id": "10000", "group_id": "30000", "created_at_ms": now - 10000,
-                                   "event_time": now // 1000 - 10},
-                    "direct_targets": [{"qq": "20000", "attribution": "associated_inviter" if inviter else "operator",
-                                        "state": "pending", "notice_done": False}], "profile_targets": []}
+            "old": {
+                "payload": {
+                    "platform_id": "test",
+                    "self_id": "10000",
+                    "group_id": "30000",
+                    "created_at_ms": now - 10000,
+                    "event_time": now // 1000 - 10,
+                },
+                "direct_targets": [
+                    {
+                        "qq": "20000",
+                        "attribution": "associated_inviter" if inviter else "operator",
+                        "state": "pending",
+                        "notice_done": False,
+                    }
+                ],
+                "profile_targets": [],
+            }
         }
         return p, config, bot
 
