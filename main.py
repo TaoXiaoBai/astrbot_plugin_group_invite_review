@@ -952,6 +952,7 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             logger.error(f"group_invite_guard: invite review crashed: {exc}")
             await self._mark_processing_failure(group_id, record_id, exc)
         finally:
+            getattr(self, "_submitted_invite_approvals", {}).pop(request_key, None)
             await self._release_invite_request(request_key)
 
     @staticmethod
@@ -1366,9 +1367,23 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         ) if relation_scope else None
         membership_after = await self._membership_state(bot, group_id, self_id)
         outcome = await self._execute_invite_decision(
-            bot, group_id, record_id, flag, sub_type, self_id, action, reason,
-            membership_after, target_state, decision_source,
+            bot,
+            group_id,
+            record_id,
+            flag,
+            sub_type,
+            self_id,
+            action,
+            reason,
+            membership_after,
+            target_state,
+            decision_source,
             membership_before=membership_before,
+            approval_scope=scope_key(platform_id, self_id, group_id)
+            if relation_scope
+            else "",
+            request_key=request_key,
+            inviter_qq=inviter_qq,
         )
         if decision_source == "trusted_inviter_config_error":
             outcome.update(state="TRUST_CONFIG_FAILED", result="可信邀请配置读取异常，未自动处理")
@@ -1428,6 +1443,9 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             alt_warning=alt_warning,
         )
         if after_revision is not None and membership_after in ("IN", "OUT"):
+            submitted = getattr(self, "_submitted_invite_approvals", {}).get(
+                request_key
+            )
             admission = (
                 await self._find_admission_for_join(
                     group_id, self_id, platform_id, request_key=request_key
@@ -1436,11 +1454,23 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 else None
             )
             await self._record_relation_safely(
-                platform_id=platform_id, self_id=self_id, group_id=group_id,
-                membership=membership_after, evidence="邀请后匹配 bot 查询",
-                event_key="relation:query:" + request_key, expected_revision=after_revision,
-                inviter=str((admission or {}).get("inviter") or "") if membership_after == "IN" and membership_before == "OUT" else None,
-                request_key=str((admission or {}).get("request_key") or ""))
+                platform_id=platform_id,
+                self_id=self_id,
+                group_id=group_id,
+                membership=membership_after,
+                evidence="邀请后匹配 bot 查询",
+                event_key="relation:query:" + request_key,
+                expected_revision=after_revision,
+                inviter=str((admission or {}).get("inviter") or "")
+                if membership_after == "IN" and membership_before == "OUT"
+                else None,
+                request_key=request_key
+                if submitted
+                else str((admission or {}).get("request_key") or ""),
+                submitted_approval=submitted
+                if saved and outcome["state"] == "APPROVED"
+                else None,
+            )
         if not saved:
             replay_guard = (
                 "persisted IN_FLIGHT state prevents automatic replay"
@@ -1466,7 +1496,7 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         self, bot, group_id: str, record_id: str, flag: str, sub_type: str,
         self_id: str, action: str, reason: str, membership: str,
         target_state: str, decision_source: str = "llm",
-        *, membership_before: str = "UNKNOWN",
+        *, membership_before: str = "UNKNOWN", approval_scope: str = "", request_key: str = "", inviter_qq: str = "",
     ) -> dict:
         outcome = {
             "attempted": False, "succeeded": False, "decision_succeeded": False,
@@ -1553,6 +1583,15 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
                 (self, lambda: self._approval_enabled(action))
             )
             try:
+                if action == "approve" and approval_scope and request_key:
+                    if not hasattr(self, "_submitted_invite_approvals"):
+                        self._submitted_invite_approvals = {}
+                    self._submitted_invite_approvals[request_key] = {
+                        "scope": approval_scope,
+                        "inviter": inviter_qq,
+                        "time": int(time.time()),
+                        "notice_seen": False,
+                    }
                 await self._call_action(
                     bot,
                     "set_group_add_request",
@@ -2204,33 +2243,39 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             if saved:
                 outcome = "human"
                 reply = "我记下了。这次我不自己下结论，留给管理员看。"
-                try:
-                    if (
+
+                def own_appeal_current():
+                    return (
                         inquiry_current()
                         and source == "private"
                         and sender_id == target_qq
                         and sender_banned
                         and decision.get("wants_human") is False
-                        and self._cfg("private_intent", "self_appeal_review", True)
+                        and _as_bool(
+                            self._cfg("private_intent", "self_appeal_review", True)
+                        )
                         and self._tool_allowed(event)[0]
-                    ):
+                    )
+
+                try:
+                    if own_appeal_current():
                         entry = dict(self._find_ban_entry(sender_id) or {})
                         if self._same_reviewed_ban(sender_id, entry):
-                            action, natural = await self._review_own_appeal(event, sender_id, text, entry)
+                            action, natural = await self._review_own_appeal(
+                                event, sender_id, text, entry
+                            )
                             if (
                                 action == "restore"
-                                and inquiry_current()
-                                and self._tool_allowed(event)[0]
-                                and self._cfg(
-                                    "private_intent", "self_appeal_review", True
-                                )
+                                and own_appeal_current()
                                 and await self._unban_text(
-                                    sender_id, reviewed_ban=entry
+                                    sender_id,
+                                    reviewed_ban=entry,
+                                    review_authorized=own_appeal_current,
                                 )
                                 is True
                             ):
                                 outcome, reply = action, natural or "那我们继续聊吧。"
-                            elif action == "keep":
+                            elif action == "keep" and own_appeal_current():
                                 outcome, reply = action, natural or "我看过了，这次我还是想先维持原来的决定。"
                     async with self._invite_lock("_appeal_kv_lock"):
                         records = await self.get_kv_data("appeal_records", [])
@@ -2489,6 +2534,8 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
             if age < -60 or age > 600:
                 continue
             state = str(rec.get("execution_state") or "")
+            if state == "APPROVE_IN_FLIGHT":
+                return None
             if state not in (
                 "APPROVED",
                 "EXTERNAL_JOIN_APPROVED",
@@ -6982,7 +7029,14 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
         matches = [row for row in entries if not self._filter_ban_list([row], qq)]
         return matches == [expected] and self._ban_entry_active(expected)
 
-    async def _unban_text(self, qq: str, resolution: str = "normal", *, reviewed_ban=None) -> str | bool:
+    async def _unban_text(
+        self,
+        qq: str,
+        resolution: str = "normal",
+        *,
+        reviewed_ban=None,
+        review_authorized=None,
+    ) -> str | bool:
         qq = str(qq).strip()
         resolution = _parse_unban_resolution(resolution)
         if resolution is None or not re.fullmatch(r"\d{5,12}", qq):
@@ -6999,7 +7053,11 @@ class GroupInviteGuardPlugin(RiskControlMixin, GroupRelationGuardMixin, Star):
 
         def can_restore():
             return not automatic or (
-                self._guard_enabled() and self._same_reviewed_ban(qq, reviewed_ban)
+                self._guard_enabled()
+                and _as_bool(self._cfg("private_intent", "self_appeal_review", True))
+                and review_authorized is not None
+                and review_authorized()
+                and self._same_reviewed_ban(qq, reviewed_ban)
             )
 
         async with self._invite_lock("_mute_action_lock"), early_ban_lock:

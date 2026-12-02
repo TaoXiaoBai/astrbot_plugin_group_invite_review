@@ -488,7 +488,7 @@ class ReleaseSafetyTests(unittest.IsolatedAsyncioTestCase):
                 p, config = self.setup_bans([entry])
                 lock = p._invite_lock(lock_name)
                 await lock.acquire()
-                task = asyncio.create_task(p._unban_text('20000', reviewed_ban=entry))
+                task = asyncio.create_task(p._unban_text('20000', reviewed_ban=entry, review_authorized=lambda: True))
                 await asyncio.sleep(0)
                 self.assertFalse(task.done())
                 p.config['basic']['enable'] = False
@@ -498,3 +498,147 @@ class ReleaseSafetyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(p.put_calls)
                 await p._unban_text('20000')
                 self.assertFalse(config['ban_list'])
+
+    async def test_join_notice_waiting_for_approval_uses_confirmed_current_request(
+        self,
+    ):
+        for old in (False, True):
+            with self.subTest(old=old):
+                await self._approval_notice_round(old=old, expected="20000")
+
+    async def test_unreliable_join_notice_does_not_bind_pending_or_old_request(self):
+        for updates, reject in (
+            ({"operator_id": 40000}, False),
+            ({"time": 0}, False),
+            ({"sub_type": "approve"}, False),
+            ({"post_type": "message"}, False),
+            ({"time": "invalid"}, False),
+            ({}, True),
+        ):
+            with self.subTest(updates=updates, reject=reject):
+                await self._approval_notice_round(
+                    old=True, updates=updates, reject=reject
+                )
+
+    async def _approval_notice_round(
+        self, *, old, updates=None, reject=False, expected=""
+    ):
+        def invite(flag, sender):
+            event = self.invite(bot)
+            event.message_obj.raw_message.update(flag=flag, user_id=sender)
+            return event
+
+        p = self.make_plugin(
+            membership=["OUT"] * 5 + ["IN"] if old else ["OUT", "OUT", "IN"]
+        )
+        observed = []
+        make_notice = self.notice
+
+        class Bot(fixtures.FakeBot):
+            async def set_group_add_request(self, **params):
+                await super().set_group_add_request(**params)
+                if params["flag"] != "current":
+                    return
+                notice = make_notice(self, int(time.time()), join=True)
+                notice.message_obj.raw_message["operator_id"] = 20000
+                notice.message_obj.raw_message.update(updates or {})
+                await p.on_group_join(notice)
+                relation = next(iter(p._kv[RELATIONS_KEY]["records"].values()))
+                observed.append((relation["membership"], relation["inviter"]))
+                if reject:
+                    raise RuntimeError("approval failed")
+
+        bot = Bot()
+        if old:
+            await p.on_group_invite(invite("old", 40000))
+        await p.on_group_invite(invite("current", 20000))
+        relation = next(iter(p._kv[RELATIONS_KEY]["records"].values()))
+        self.assertEqual(observed, [("IN", "")])
+        self.assertEqual(relation["inviter"], expected)
+        current = p._kv["invite_records"]["30000"][-1]
+        self.assertEqual(
+            current["execution_state"], "ACTION_FAILED" if reject else "APPROVED"
+        )
+        if expected:
+            self.assertEqual(relation["request_key"], current["request_key"])
+
+    async def test_automatic_appeal_rechecks_full_authority_before_unlock(self):
+        import asyncio
+        from test_appeals import AppealEvent
+
+        for change in ("self_review", "tool", "admin", "sender"):
+            with self.subTest(change=change):
+                entry = {
+                    "user_id": "20000",
+                    "source": "group_invite_guard",
+                    "ban_id": "fixture",
+                    "duration": -1,
+                }
+                p, config = self.setup_bans([entry])
+                p._ask_blacklist_inquiry = AsyncMock(
+                    return_value={
+                        "is_guard_related": True,
+                        "is_appeal": True,
+                        "wants_human": False,
+                    }
+                )
+                p._review_own_appeal = AsyncMock(return_value=("restore", "恢复"))
+                event = AppealEvent("我要申诉", sender="20000")
+                lock = p._invite_lock("_qq_tools_lock")
+                await lock.acquire()
+                entering = asyncio.Event()
+                unban = p._unban_text
+
+                async def unban_when_waiting(*args, **kwargs):
+                    entering.set()
+                    return await unban(*args, **kwargs)
+
+                p._unban_text = unban_when_waiting
+                task = asyncio.create_task(p.on_private_blacklist_inquiry(event))
+                try:
+                    await asyncio.wait_for(entering.wait(), 1)
+                    if change == "self_review":
+                        p.config["private_intent"] = {"self_appeal_review": False}
+                    elif change == "tool":
+                        p.config["llm_integration"] = {"llm_tool_ban": False}
+                    elif change == "admin":
+                        p.config["llm_integration"] = {"llm_tool_require_admin": True}
+                        event.is_admin = lambda: False
+                    else:
+                        event.sender = "21000"
+                finally:
+                    lock.release()
+                await asyncio.wait_for(task, 1)
+                self.assertEqual(config["ban_list"], [entry])
+                self.assertNotIn("direct_unban_watermarks", p._kv)
+                self.assertNotIn("mute_event_jobs", p._kv)
+                p._record_profile_management.assert_not_awaited()
+                await unban("20000")
+                self.assertFalse(config["ban_list"])
+
+    async def test_restart_with_unknown_approval_outcome_does_not_assign_an_old_inviter(
+        self,
+    ):
+        import asyncio
+
+        p = self.make_plugin(membership=["OUT"] * 5)
+
+        class Bot(fixtures.FakeBot):
+            async def set_group_add_request(self, **params):
+                if params["flag"] == "interrupted":
+                    raise asyncio.CancelledError
+                await super().set_group_add_request(**params)
+
+        bot = Bot()
+        old = self.invite(bot)
+        old.message_obj.raw_message.update(flag="old", user_id=40000)
+        await p.on_group_invite(old)
+        pending = self.invite(bot)
+        pending.message_obj.raw_message["flag"] = "interrupted"
+        with self.assertRaises(asyncio.CancelledError):
+            await p.on_group_invite(pending)
+        restarted = self.make_plugin()
+        restarted._kv = p._kv
+        await restarted.on_group_join(self.notice(bot, int(time.time()), join=True))
+        relation = next(iter(restarted._kv[RELATIONS_KEY]["records"].values()))
+        self.assertEqual((relation["membership"], relation["inviter"]), ("IN", ""))
